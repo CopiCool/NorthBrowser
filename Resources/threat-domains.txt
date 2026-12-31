@@ -1,0 +1,7 @@
+# Known malicious / phishing test and demonstration hosts.
+# Combined with the refreshed OpenPhish feed at runtime.
+malware.testing.google.test
+phishing.testing.google.test
+testsafebrowsing.appspot.com
+malware.example
+phishing.example
