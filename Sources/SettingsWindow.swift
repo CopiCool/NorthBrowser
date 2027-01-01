@@ -122,6 +122,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         dropdown.close()
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        // Release the hosting controller and its SwiftUI view tree. The Memory
+        // pane's refresh task is tied to the view lifetime, so closing Settings
+        // stops all live process sampling instead of retaining a hidden window.
+        closing.contentViewController = nil
+        window = nil
     }
 }
 
@@ -678,7 +684,7 @@ private struct MemoryPane: View {
                 StatTile(
                     title: "Browser footprint",
                     value: MemoryManager.formatMemory(memory.snapshot.totalBrowserBytes),
-                    detail: memory.snapshot.webKitMeasured ? "App + WebKit helpers" : "No WebKit page active yet",
+                    detail: memory.snapshot.webKitMeasured ? "App + attributed WebKit processes" : "No WebKit page active yet",
                     symbol: "gauge.with.dots.needle.33percent",
                     palette: palette
                 )
@@ -692,31 +698,79 @@ private struct MemoryPane: View {
                 StatTile(
                     title: "Web content",
                     value: memory.snapshot.webKitMeasured ? MemoryManager.formatMemory(memory.snapshot.webContentBytes) : "—",
-                    detail: "Responsible WebKit content processes",
+                    detail: memory.snapshot.webKitMeasured
+                        ? "\(memory.snapshot.webContentProcessCount) renderer process\(memory.snapshot.webContentProcessCount == 1 ? "" : "es")"
+                        : "No renderer process measured yet",
                     symbol: "globe",
                     palette: palette
                 )
                 StatTile(
-                    title: "WebKit helpers",
-                    value: memory.snapshot.webKitMeasured ? MemoryManager.formatMemory(memory.snapshot.webKitHelperBytes) : "—",
-                    detail: "Networking and GPU helpers",
-                    symbol: "gearshape.2",
+                    title: "GPU process",
+                    value: memory.snapshot.webKitMeasured ? MemoryManager.formatMemory(memory.snapshot.gpuBytes) : "—",
+                    detail: "Shared WebKit compositor and media",
+                    symbol: "cpu",
                     palette: palette
                 )
                 StatTile(
-                    title: "Active tabs",
-                    value: "\(browser.activeTabCount)",
-                    detail: "Loaded or lightweight blank tabs",
+                    title: "Networking",
+                    value: memory.snapshot.webKitMeasured ? MemoryManager.formatMemory(memory.snapshot.networkingBytes) : "—",
+                    detail: "Shared WebKit network process",
+                    symbol: "network",
+                    palette: palette
+                )
+                StatTile(
+                    title: "Tabs",
+                    value: "\(browser.tabs.count) open",
+                    detail: "\(browser.activeTabCount) live · \(browser.sleepingTabCount) suspended",
                     symbol: "square.on.square",
                     palette: palette
                 )
-                StatTile(
-                    title: "Suspended tabs",
-                    value: "\(browser.sleepingTabCount)",
-                    detail: "WebKit pages released to save memory",
-                    symbol: "moon.zzz.fill",
-                    palette: palette
-                )
+            }
+
+            SettingsCard(palette: palette) {
+                HStack(spacing: 8) {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.accent)
+                    Text("Tasks")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer(minLength: 8)
+                    Text(memory.lastMemoryRefresh.map { "Updated \($0.formatted(date: .omitted, time: .shortened))" } ?? "Measuring…")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(palette.textTertiary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                Rectangle()
+                    .fill(palette.rowSeparator)
+                    .frame(height: 1)
+                    .padding(.leading, 14)
+
+                if memory.tabSnapshots.isEmpty {
+                    Text("No tabs to measure.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ForEach(Array(memory.tabSnapshots.enumerated()), id: \.element.id) { index, task in
+                        TabTaskRow(task: task, palette: palette) {
+                            Task {
+                                browser.suspendTab(task.id)
+                                await memory.refreshAll(tabs: browser.tabs, activeTabID: browser.activeTabID)
+                            }
+                        }
+                        if index < memory.tabSnapshots.count - 1 {
+                            Rectangle()
+                                .fill(palette.rowSeparator)
+                                .frame(height: 1)
+                                .padding(.leading, 14)
+                        }
+                    }
+                }
             }
 
             SettingsCard(palette: palette) {
@@ -734,21 +788,21 @@ private struct MemoryPane: View {
 
             HStack(spacing: 8) {
                 SettingsActionButton(title: "Refresh", symbol: "arrow.clockwise", palette: palette, isEnabled: !busy) {
-                    Task { await memory.refreshAll() }
+                    Task { await memory.refreshAll(tabs: browser.tabs, activeTabID: browser.activeTabID) }
                 }
                 SettingsActionButton(title: "Clear caches", symbol: "trash", palette: palette, isEnabled: !busy) {
                     Task {
                         await PrivacyManager.shared.clear(.cache)
-                        await memory.refreshAll()
+                        await memory.refreshAll(tabs: browser.tabs, activeTabID: browser.activeTabID)
                     }
                 }
                 SettingsActionButton(title: "Sleep inactive now", symbol: "moon.zzz", palette: palette, isEnabled: browser.inactiveTabCount > 0) {
                     browser.sleepInactiveTabsNow()
-                    Task { await memory.refreshAll() }
+                    Task { await memory.refreshAll(tabs: browser.tabs, activeTabID: browser.activeTabID) }
                 }
                 SettingsActionButton(title: "Close inactive tabs", symbol: "xmark.circle", kind: .secondary, palette: palette, isEnabled: browser.inactiveTabCount > 0) {
                     browser.closeInactiveTabs()
-                    Task { await memory.refreshAll() }
+                    Task { await memory.refreshAll(tabs: browser.tabs, activeTabID: browser.activeTabID) }
                 }
                 Spacer(minLength: 0)
                 if busy || browser.isOptimizingMemory {
@@ -773,7 +827,7 @@ private struct MemoryPane: View {
                     ) {
                         Task {
                             await browser.optimizeMemory()
-                            await memory.refreshAll()
+                            await memory.refreshAll(tabs: browser.tabs, activeTabID: browser.activeTabID)
                         }
                     }
                 }
@@ -796,18 +850,8 @@ private struct MemoryPane: View {
 
             SettingsCard(palette: palette) {
                 SettingsToggleRow(
-                    title: "Memory Saver",
-                    subtitle: "Loads YouTube in its lightweight mobile web app, evicts played video buffers, hides heavy page sections and terminates background WebKit processes immediately. A single desktop YouTube tab otherwise uses close to 1 GB of RAM.",
-                    isOn: settings.memorySaverEnabled,
-                    palette: palette,
-                    showsDivider: false
-                ) { settings.memorySaverEnabled = $0 }
-            }
-
-            SettingsCard(palette: palette) {
-                SettingsToggleRow(
                     title: "Sleep inactive tabs",
-                    subtitle: "Releases a background tab’s WebKit page to save memory. Selecting the tab reloads it from its address.",
+                    subtitle: "Suspends a background tab after the selected delay, preserving its URL, title, back/forward history, scroll position and form state through WebKit session state. Audio, loading pages and overlays are never suspended.",
                     isOn: settings.tabSleepEnabled,
                     palette: palette,
                     showsDivider: true
@@ -872,19 +916,77 @@ private struct MemoryPane: View {
             }
 
             SettingsNote(
-                text: "Measurements include this app and WebKit helper processes attributed to it via the system responsibility API. Usage is read only while this pane is open. WKWebView does not expose per-tab process memory, so tabs are reported by active/suspended state; a tab that is playing audio is never suspended automatically.",
+                text: "Footprints are real phys_footprint values from this app and WebKit helper processes attributed to it by the OS responsibility API. Per-tab rows use WebKit's runtime WebContent process identifier when available (guarded); a suspended or blank tab has no renderer, shown as —. GPU, Networking and shared helpers cannot be attributed to individual tabs. Usage is measured only while this pane is open.",
                 symbol: "info.circle",
                 palette: palette
             )
         }
         .task {
-            await memory.refreshAll()
+            await memory.refreshAll(tabs: browser.tabs, activeTabID: browser.activeTabID)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
                 guard !Task.isCancelled else { break }
-                memory.refreshMemorySnapshot()
+                await memory.refreshMemorySnapshot(tabs: browser.tabs, activeTabID: browser.activeTabID)
             }
         }
+    }
+}
+
+private struct TabTaskRow: View {
+    let task: TabMemorySnapshot
+    let palette: Palette
+    let onSuspend: () -> Void
+
+    private var statusTint: Color {
+        switch task.status {
+        case .active: return palette.accent
+        case .loading: return palette.warning
+        case .playingMedia: return palette.accent
+        case .suspended: return palette.textTertiary
+        case .background, .blank: return palette.textSecondary
+        }
+    }
+
+    private var subtitle: String {
+        var pieces: [String] = []
+        if task.host.isEmpty { pieces.append("No page loaded") } else { pieces.append(task.host) }
+        if let pid = task.processIdentifier { pieces.append("PID \(pid)") }
+        if task.isPrivate { pieces.append("Private") }
+        return pieces.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(task.title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(subtitle)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(palette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(task.footprintBytes.map { MemoryManager.formatBytes($0) } ?? "—")
+                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.textPrimary)
+                    .monospacedDigit()
+                SettingsPill(text: task.status.rawValue, tint: statusTint, palette: palette)
+            }
+            SettingsActionButton(
+                title: task.status == .suspended ? "Suspended" : "Suspend",
+                symbol: "moon.zzz",
+                palette: palette,
+                isEnabled: task.canSuspend,
+                action: onSuspend
+            )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }
 

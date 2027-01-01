@@ -7,6 +7,9 @@ import AppKit
 /// exact placeholder styling, no bezel or focus ring, select-all on focus,
 /// and reliable keyboard handling for suggestions.
 struct URLTextField: NSViewRepresentable {
+    /// Identity of the tab that owns this field. Switching tabs must refresh
+    /// the text even when the two tabs happen to share an address revision.
+    let tabID: UUID
     let text: String
     let revision: Int
     let focusRequest: Int
@@ -23,6 +26,7 @@ struct URLTextField: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: URLTextField
+        var lastTabID: UUID?
         var lastRevision: Int = -1
         var lastFocusRequest: Int
         var lastBlurRequest: Int
@@ -113,7 +117,21 @@ struct URLTextField: NSViewRepresentable {
             applyStyle(to: field)
         }
 
-        if coordinator.lastRevision != revision {
+        let tabChanged = coordinator.lastTabID != tabID
+        coordinator.lastTabID = tabID
+        if tabChanged {
+            // Focus/blur counters belong to the previous tab. Re-baseline them
+            // so switching tabs never replays stale requests, while a fresh
+            // request from the new tab (for example new-tab auto focus) fires.
+            coordinator.lastFocusRequest = focusRequest
+            coordinator.lastBlurRequest = blurRequest
+            if let window = field.window,
+               let editor = field.currentEditor() as? NSTextView,
+               window.firstResponder === editor {
+                window.makeFirstResponder(nil)
+            }
+        }
+        if tabChanged || coordinator.lastRevision != revision {
             coordinator.lastRevision = revision
             if field.stringValue != text {
                 field.stringValue = text

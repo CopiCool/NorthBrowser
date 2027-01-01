@@ -151,7 +151,7 @@ struct CompactBar: View {
                                 HStack(spacing: 4) {
                                     ForEach(controller.tabs) { item in
                                         TabChip(
-                                            tab: item,
+                                            summary: item.summary,
                                             isActive: controller.activeTabID == item.id,
                                             palette: palette,
                                             onSelect: { controller.selectTab(item.id) },
@@ -397,7 +397,7 @@ struct VerticalTabSidebar: View {
                 VStack(spacing: 3) {
                     ForEach(controller.tabs) { tab in
                         VerticalTabRow(
-                            tab: tab,
+                            summary: tab.summary,
                             isActive: controller.activeTabID == tab.id,
                             collapsed: collapsed,
                             palette: palette,
@@ -476,7 +476,7 @@ struct VerticalTabSidebar: View {
 }
 
 struct VerticalTabRow: View {
-    @ObservedObject var tab: BrowserTab
+    @ObservedObject var summary: TabSummary
     let isActive: Bool
     let collapsed: Bool
     let palette: Palette
@@ -487,12 +487,12 @@ struct VerticalTabRow: View {
     @State private var closeHovering = false
 
     private var displayTitle: String {
-        tab.title.isEmpty ? "New Tab" : tab.title
+        summary.title.isEmpty ? "New Tab" : summary.title
     }
 
     private var helpText: String {
-        if tab.isSleeping { return "\(displayTitle) — sleeping to save memory. Click to reload." }
-        return tab.isPrivate ? "Private tab · \(displayTitle)" : displayTitle
+        if summary.isSleeping { return "\(displayTitle) — sleeping to save memory. Click to reload." }
+        return summary.isPrivate ? "Private tab · \(displayTitle)" : displayTitle
     }
 
     var body: some View {
@@ -503,7 +503,7 @@ struct VerticalTabRow: View {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(isActive ? palette.accentSoft.opacity(palette.isDark ? 0.9 : 1.0) : palette.controlBackground.opacity(palette.isDark ? 0.55 : 0.65))
                         FaviconView(
-                            tab: tab,
+                            summary: summary,
                             size: Metrics.faviconSize,
                             palette: palette,
                             tint: isActive ? palette.accent : palette.textSecondary
@@ -522,17 +522,17 @@ struct VerticalTabRow: View {
                         Spacer(minLength: 4)
 
                         HStack(spacing: 4) {
-                            if tab.isPrivate {
+                            if summary.isPrivate {
                                 Image(systemName: "eye.slash.fill")
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(palette.textTertiary)
                             }
-                            if tab.isSleeping {
+                            if summary.isSleeping {
                                 Image(systemName: "moon.zzz.fill")
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(palette.textTertiary)
                             }
-                            if tab.isPlayingAudio {
+                            if summary.isPlayingAudio {
                                 Image(systemName: "speaker.wave.2.fill")
                                     .font(.system(size: 9.5, weight: .medium))
                                     .foregroundStyle(palette.accent)

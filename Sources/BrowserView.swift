@@ -96,14 +96,6 @@ struct BrowserView: View {
                     .zIndex(100)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .onContinuousHover(coordinateSpace: .local) { phase in
-                switch phase {
-                case .active(let point):
-                    frameless.pointerMovedFromTop(to: point, size: proxy.size)
-                case .ended:
-                    break
-                }
-            }
             .overlayPreferenceValue(URLFieldAnchorKey.self) { anchor in
                 if let active = controller.activeTab,
                    active.showSuggestions, !active.suggestions.isEmpty,
@@ -199,7 +191,7 @@ struct ProTabBar: View {
                             HStack(spacing: 4) {
                                 ForEach(controller.tabs) { tab in
                                     TabChip(
-                                        tab: tab,
+                                        summary: tab.summary,
                                         isActive: controller.activeTabID == tab.id,
                                         palette: palette,
                                         onSelect: { controller.selectTab(tab.id) },
@@ -261,7 +253,7 @@ struct ProTabBar: View {
 }
 
 struct TabChip: View {
-    @ObservedObject var tab: BrowserTab
+    @ObservedObject var summary: TabSummary
     let isActive: Bool
     let palette: Palette
     let onSelect: () -> Void
@@ -276,11 +268,11 @@ struct TabChip: View {
     @State private var closeHovering = false
 
     private var activeBackground: Color {
-        tab.isPrivate ? palette.privateActiveTabBackground : palette.activeTabBackground
+        summary.isPrivate ? palette.privateActiveTabBackground : palette.activeTabBackground
     }
 
     private var inactiveBackground: Color {
-        tab.isPrivate ? palette.privateTabBackground : palette.inactiveTabBackground
+        summary.isPrivate ? palette.privateTabBackground : palette.inactiveTabBackground
     }
 
     private var textColor: Color {
@@ -288,12 +280,12 @@ struct TabChip: View {
     }
 
     private var displayTitle: String {
-        tab.title.isEmpty ? "New Tab" : tab.title
+        summary.title.isEmpty ? "New Tab" : summary.title
     }
 
     private var helpText: String {
-        if tab.isSleeping { return "\(displayTitle) — sleeping to save memory. Click to reload." }
-        return tab.isPrivate ? "Private tab · \(displayTitle)" : displayTitle
+        if summary.isSleeping { return "\(displayTitle) — sleeping to save memory. Click to reload." }
+        return summary.isPrivate ? "Private tab · \(displayTitle)" : displayTitle
     }
 
     var body: some View {
@@ -303,13 +295,13 @@ struct TabChip: View {
             // active or inactive, with no parent tap gesture competing for it.
             Button(action: onSelect) {
                 HStack(spacing: 5) {
-                    if tab.isPrivate {
+                    if summary.isPrivate {
                         Image(systemName: "eye.slash.fill")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(textColor.opacity(isActive ? 0.85 : 0.65))
                     }
 
-                    if tab.isSleeping {
+                    if summary.isSleeping {
                         Image(systemName: "moon.zzz.fill")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(textColor.opacity(isActive ? 0.85 : 0.62))
@@ -603,6 +595,7 @@ struct AddressBar: View {
                 .fill(palette.fieldBackground)
 
             URLTextField(
+                tabID: tab.id,
                 text: tab.urlText,
                 revision: tab.addressRevision,
                 focusRequest: tab.focusRequest,

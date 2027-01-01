@@ -287,6 +287,19 @@ final class BrowserController: ObservableObject {
 
     // MARK: Inactive-tab sleeping
 
+    /// Explicit per-tab suspension from the task manager. Never touches the
+    /// active tab, a page that is loading, an overlay, or media that is playing.
+    @discardableResult
+    func suspendTab(_ id: UUID) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }),
+              id != activeTabID,
+              tab.canSuspend else { return false }
+        cancelSleepTask(for: id)
+        let suspended = tab.sleepIfPossible() || tab.releaseIdleResourcesForMemory()
+        updateTabStats()
+        return suspended
+    }
+
     /// Puts every inactive tab that can sleep into the sleeping state now.
     func sleepInactiveTabsNow() {
         for tab in tabs where tab.id != activeTabID {
@@ -309,7 +322,7 @@ final class BrowserController: ObservableObject {
         isOptimizingMemory = true
         defer { isOptimizingMemory = false }
 
-        MemoryManager.shared.refreshMemorySnapshot()
+        await MemoryManager.shared.refreshMemorySnapshot(tabs: tabs, activeTabID: activeTabID)
         let before = MemoryManager.shared.snapshot.totalBrowserBytes
 
         var suspended = 0
@@ -338,7 +351,7 @@ final class BrowserController: ObservableObject {
         // Give WebKit a moment to retire released content processes so the
         // reported saving reflects the optimisation.
         try? await Task.sleep(nanoseconds: 250_000_000)
-        MemoryManager.shared.refreshMemorySnapshot()
+        await MemoryManager.shared.refreshMemorySnapshot(tabs: tabs, activeTabID: activeTabID)
         let after = MemoryManager.shared.snapshot.totalBrowserBytes
         let freed = before > after ? before - after : 0
 
@@ -491,23 +504,6 @@ final class BrowserController: ObservableObject {
             .debounce(for: .milliseconds(70), scheduler: RunLoop.main)
             .sink { _ in
                 ContentBlocker.shared.settingsDidChange()
-            }
-            .store(in: &cancellables)
-
-        store.$memorySaverEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                guard let self else { return }
-                for tab in self.tabs {
-                    tab.applyMemorySaverChange()
-                }
-                if enabled {
-                    self.sleepInactiveTabsNow()
-                    self.showToast("Memory Saver on — YouTube now loads its lightweight mobile page")
-                } else {
-                    self.showToast("Memory Saver off — YouTube loads the full desktop page")
-                }
             }
             .store(in: &cancellables)
 

@@ -19,6 +19,8 @@ struct NavigationState: Equatable {
 final class NavigationController {
     private weak var webView: WKWebView?
     private var observations: [NSKeyValueObservation] = []
+    private var lastState: NavigationState?
+    private var publishScheduled = false
     var onChange: ((NavigationState) -> Void)?
 
     func attach(to webView: WKWebView) {
@@ -39,6 +41,8 @@ final class NavigationController {
         observations.forEach { $0.invalidate() }
         observations.removeAll()
         webView = nil
+        lastState = nil
+        publishScheduled = false
     }
 
     func publish() {
@@ -51,13 +55,29 @@ final class NavigationController {
             url: webView.url,
             title: webView.title
         )
+        guard state != lastState else { return }
+        lastState = state
         onChange?(state)
+    }
+
+    /// Coalesces bursts of KVO notifications (progress, title and URL often
+    /// change in the same run-loop turn) into one snapshot publish.
+    private func schedulePublish() {
+        guard !publishScheduled else { return }
+        publishScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.publishScheduled = false
+            self.publish()
+        }
     }
 
     private func observe<T>(_ keyPath: KeyPath<WKWebView, T>, on webView: WKWebView) -> NSKeyValueObservation {
         webView.observe(keyPath, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async { [weak self] in
-                self?.publish()
+            if Thread.isMainThread {
+                self?.schedulePublish()
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.schedulePublish() }
             }
         }
     }

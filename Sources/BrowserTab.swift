@@ -2,24 +2,7 @@ import Foundation
 import AppKit
 import WebKit
 import Combine
-
-// MARK: - Smooth scrolling web view
-
-/// WKWebView subclass that distinguishes classic mouse-wheel events from
-/// trackpad / Magic Mouse gestures at the AppKit level. Non-precise wheel
-/// events are tagged for the injected DOM helper so only mouse scrolling is
-/// animated; precise events go straight to WebKit's native momentum engine.
-final class SmoothScrollWebView: WKWebView {
-    override func scrollWheel(with event: NSEvent) {
-        if !event.hasPreciseScrollingDeltas {
-            evaluateJavaScript(
-                "window.__obMouseTick=(window.__obMouseTick||0)+1;window.__obMouseTickAt=performance.now();",
-                completionHandler: nil
-            )
-        }
-        super.scrollWheel(with: event)
-    }
-}
+import ObjectiveC
 
 // MARK: - Overlay model
 
@@ -39,6 +22,74 @@ enum BrowserOverlay: Equatable, Hashable {
     }
 }
 
+// MARK: - Guarded WebKit runtime telemetry
+
+/// Optional WebKit runtime probes used for real process-level telemetry and
+/// media protection. Every selector is resolved defensively; if a future
+/// WebKit removes it, the app falls back to aggregate attribution and the
+/// injected media observer instead of failing.
+private enum WebKitProcessIntrospection {
+    private typealias PIDGetter = @convention(c) (AnyObject, Selector) -> Int32
+    private typealias BoolGetter = @convention(c) (AnyObject, Selector) -> Bool
+
+    private static let webProcessSelector = NSSelectorFromString("_webProcessIdentifier")
+    private static let provisionalProcessSelector = NSSelectorFromString("_provisionalWebProcessIdentifier")
+    private static let playingAudioSelector = NSSelectorFromString("_isPlayingAudio")
+
+    private static let webProcessGetter: PIDGetter? = {
+        guard let method = class_getInstanceMethod(WKWebView.self, webProcessSelector) else { return nil }
+        return unsafeBitCast(method_getImplementation(method), to: PIDGetter.self)
+    }()
+
+    private static let provisionalProcessGetter: PIDGetter? = {
+        guard let method = class_getInstanceMethod(WKWebView.self, provisionalProcessSelector) else { return nil }
+        return unsafeBitCast(method_getImplementation(method), to: PIDGetter.self)
+    }()
+
+    private static let playingAudioGetter: BoolGetter? = {
+        guard let method = class_getInstanceMethod(WKWebView.self, playingAudioSelector) else { return nil }
+        return unsafeBitCast(method_getImplementation(method), to: BoolGetter.self)
+    }()
+
+    static func rendererPID(of webView: WKWebView) -> Int32? {
+        if let getter = webProcessGetter {
+            let pid = getter(webView, webProcessSelector)
+            if pid > 0 { return pid }
+        }
+        if let getter = provisionalProcessGetter {
+            let pid = getter(webView, provisionalProcessSelector)
+            if pid > 0 { return pid }
+        }
+        return nil
+    }
+
+    static func engineReportsPlayingAudio(_ webView: WKWebView) -> Bool {
+        guard let getter = playingAudioGetter else { return false }
+        return getter(webView, playingAudioSelector)
+    }
+}
+
+// MARK: - Tab strip summary
+
+/// Small, separate observable object for lightweight tab-strip views. It only
+/// changes when a visual property of the tab chip changes (title, sleep/audio
+/// state, favicon host), so frequent address-bar/navigation/progress updates
+/// on `BrowserTab` never re-render every open tab.
+@MainActor
+final class TabSummary: ObservableObject, Identifiable {
+    let id: UUID
+    @Published fileprivate(set) var title: String = "New Tab"
+    @Published fileprivate(set) var host: String = ""
+    @Published fileprivate(set) var isPrivate: Bool
+    @Published fileprivate(set) var isSleeping: Bool = false
+    @Published fileprivate(set) var isPlayingAudio: Bool = false
+
+    init(id: UUID, isPrivate: Bool) {
+        self.id = id
+        self.isPrivate = isPrivate
+    }
+}
+
 // MARK: - BrowserTab
 
 /// One browsing tab: a WebKit-backed page, its address field state, overlay,
@@ -46,11 +97,15 @@ enum BrowserOverlay: Equatable, Hashable {
 /// non-persistent WKWebsiteDataStore.
 @MainActor
 final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
-    let id = UUID()
+    let id: UUID
     let isPrivate: Bool
+    /// Lightweight projection consumed by tab-strip/sidebar rows.
+    let summary: TabSummary
 
     // Tab strip
-    @Published var title: String = "New Tab"
+    @Published var title: String = "New Tab" {
+        didSet { if summary.title != title { summary.title = title } }
+    }
 
     // Address / suggestions
     @Published var urlText: String = ""
@@ -76,15 +131,21 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     @Published private(set) var progress: Double = 0
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
-    @Published private(set) var currentURL: URL?
+    @Published private(set) var currentURL: URL? {
+        didSet { syncSummaryHost() }
+    }
     @Published private(set) var hasCommittedPage = false
     @Published private(set) var overlay: BrowserOverlay?
     @Published private(set) var webView: WKWebView?
-    @Published private(set) var isSleeping = false
+    @Published private(set) var isSleeping = false {
+        didSet { if summary.isSleeping != isSleeping { summary.isSleeping = isSleeping } }
+    }
     /// True while page media (audio or video) is actively playing. Updated by
     /// a tiny document-end media observer so inactive-tab sleep never freezes a
     /// tab that is playing sound.
-    @Published private(set) var isPlayingAudio = false
+    @Published private(set) var isPlayingAudio = false {
+        didSet { if summary.isPlayingAudio != isPlayingAudio { summary.isPlayingAudio = isPlayingAudio } }
+    }
 
     /// True while an overlay can be dismissed back to a real committed page.
     var overlayHasPriorPage: Bool { overlay != nil && overlayReturnsToPage && hasCommittedPage }
@@ -101,8 +162,23 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     /// WKWebView (and its page memory) while keeping the tab's title, address
     /// and position in the tab strip.
     var canSleep: Bool {
-        !isSleeping && overlay == nil && hasCommittedPage && currentURL != nil
-            && !isLoading && webView != nil && !isPlayingAudio
+        guard !isSleeping, overlay == nil, hasCommittedPage, currentURL != nil,
+              !isLoading, let webView, !isPlayingAudio else { return false }
+        return !WebKitProcessIntrospection.engineReportsPlayingAudio(webView)
+    }
+
+    /// Explicit task-manager suspension also covers an idle background view
+    /// that never committed a page, as long as nothing active would be lost.
+    var canSuspend: Bool {
+        guard !isSleeping, overlay == nil, !isLoading, let webView, !isPlayingAudio else { return false }
+        return !WebKitProcessIntrospection.engineReportsPlayingAudio(webView)
+    }
+
+    /// The real WebContent process currently rendering this tab, when WebKit
+    /// exposes it. Used by the task manager; nil for blank/suspended tabs.
+    var rendererProcessIdentifier: Int32? {
+        guard !isSleeping, let webView else { return nil }
+        return WebKitProcessIntrospection.rendererPID(of: webView)
     }
 
     /// When this tab stopped being the active tab. Managed by BrowserController.
@@ -143,16 +219,36 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     private var pendingProtectionReload = false
     private var latestNavState = NavigationState()
     private var sleepRestoreURL: URL?
+    /// WKWebView's serialized interaction state (back/forward history, scroll
+    /// position, form values) kept while a tab is suspended.
+    private var sleepInteractionState: Any?
+
+    private struct PendingWakeRestore {
+        let state: Any
+        let url: URL?
+    }
+    private var pendingWakeRestore: PendingWakeRestore?
+    private var pendingWakeRestoreAttempts = 0
+    private var awaitingWakeRestore = false
+    private var wakeRestoreWatchdog: Task<Void, Never>?
 
     // MARK: Init
 
     init(isPrivate: Bool) {
+        let identifier = UUID()
+        self.id = identifier
         self.isPrivate = isPrivate
+        self.summary = TabSummary(id: identifier, isPrivate: isPrivate)
         super.init()
         mediaHandler.tab = self
         navigation.onChange = { [weak self] state in
             self?.navigationStateDidChange(state)
         }
+    }
+
+    private func syncSummaryHost() {
+        let host = isPrivate ? "" : (currentURL?.host?.lowercased() ?? "")
+        if summary.host != host { summary.host = host }
     }
 
     // MARK: Hosting
@@ -166,6 +262,12 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
             return
         }
         attachWebViewIfNeeded()
+        if pendingWakeRestore != nil {
+            // Restore only once SwiftUI has placed the host in its window.
+            pendingWakeRestoreAttempts = 0
+            DispatchQueue.main.async { [weak self] in self?.applyPendingWakeRestoreIfPossible() }
+            return
+        }
         if pendingProtectionReload, hasCommittedPage, overlay == nil {
             pendingProtectionReload = false
             if !isLoading { webView?.reload() }
@@ -189,6 +291,24 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         host.addSubview(webView)
     }
 
+    /// Safari's marketing version from the installed app, used to build an
+    /// accurate Safari-compatible UA suffix. Refreshes with system updates.
+    private static let safariApplicationName: String? = {
+        let candidates = [
+            "/Applications/Safari.app/Contents/Info.plist",
+            "/System/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist",
+            "/System/Applications/Safari.app/Contents/Info.plist"
+        ]
+        for path in candidates {
+            if let info = NSDictionary(contentsOfFile: path),
+               let version = info["CFBundleShortVersionString"] as? String,
+               !version.isEmpty {
+                return "Version/\(version) Safari/605.1.15"
+            }
+        }
+        return nil
+    }()
+
     private func ensureWebView() -> WKWebView {
         if let webView { return webView }
 
@@ -197,6 +317,13 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         // navigates. Empty tabs therefore cost no WebKit renderer memory.
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore
+        // WKWebView's default UA omits Safari's `Version/... Safari/...` tokens,
+        // so some sites show false "update your browser" banners even though
+        // this runs on the system WebKit engine. Append the real installed
+        // Safari identity; this does not spoof a different engine or platform.
+        if let safariName = Self.safariApplicationName {
+            config.applicationNameForUserAgent = safariName
+        }
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         // Let WebKit's own scheduler suspend the web process of detached
         // background tabs while keeping the page alive (no reload when the
@@ -209,7 +336,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         controller.add(mediaHandler, name: Self.mediaHandlerName)
         ContentBlocker.shared.attach(to: controller)
 
-        let wv = SmoothScrollWebView(frame: hostView?.bounds ?? .zero, configuration: config)
+        let wv = WKWebView(frame: hostView?.bounds ?? .zero, configuration: config)
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.allowsBackForwardNavigationGestures = true
@@ -259,206 +386,6 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
           });
           window.addEventListener('pagehide', function() { post(false); }, true);
           report();
-        })();
-        """
-        return WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
-    }
-
-    /// Smooths classic notched mouse-wheel scrolling (deltaMode 1) with an
-    /// ease-out animation driven by requestAnimationFrame. Trackpad / Magic
-    /// Mouse events arrive as precise pixel deltas (deltaMode 0) or pinch zoom
-    /// (ctrlKey) and are ignored here so WebKit keeps native momentum and
-    /// gesture handling. Events already handled by the page are also ignored,
-    /// and the animation scrolls whichever container is under the pointer (then
-    /// chains up to ancestors and the document), so it works on ordinary pages
-    /// and in-page scroll regions alike.
-    private static func smoothWheelScript() -> WKUserScript {
-        let source = """
-        (function() {
-          if (window.__northSmoothWheel) { return; }
-          window.__northSmoothWheel = true;
-
-          var LINE_PX = 40;
-          var TAU = 62;
-          var remainingX = 0;
-          var remainingY = 0;
-          var rafId = 0;
-          var lastTime = 0;
-          var chain = [];
-          var rootScroller = null;
-          var seenMouseTick = 0;
-          var frac = new WeakMap();
-
-          function isScrollable(el, axis) {
-            if (!el || !el.isConnected) { return false; }
-            if (axis === 'y' && el.scrollHeight <= el.clientHeight + 0.5) { return false; }
-            if (axis === 'x' && el.scrollWidth <= el.clientWidth + 0.5) { return false; }
-            if (el === rootScroller) { return true; }
-            var s = null;
-            try { s = window.getComputedStyle(el); } catch (err) { return false; }
-            if (!s) { return false; }
-            var o = axis === 'y' ? s.overflowY : s.overflowX;
-            return o === 'auto' || o === 'scroll' || o === 'overlay';
-          }
-
-          function axisAvailable(el, axis, dir) {
-            if (!isScrollable(el, axis)) { return false; }
-            if (axis === 'y') {
-              var max = el.scrollHeight - el.clientHeight;
-              if (dir > 0) { return el.scrollTop < max - 0.5; }
-              if (dir < 0) { return el.scrollTop > 0.5; }
-            } else {
-              var maxX = el.scrollWidth - el.clientWidth;
-              if (dir > 0) { return el.scrollLeft < maxX - 0.5; }
-              if (dir < 0) { return el.scrollLeft > 0.5; }
-            }
-            return false;
-          }
-
-          function buildChain(target) {
-            var list = [];
-            var el = (target && target.nodeType === 1) ? target : (target && target.parentElement) || null;
-            while (el && el !== document.documentElement && el !== document.body) {
-              list.push(el);
-              // Walk out through shadow roots as well as normal parents so
-              // scrollers inside web components are found.
-              el = el.parentElement || (el.parentNode && el.parentNode.host) || null;
-            }
-            rootScroller = document.scrollingElement || document.documentElement;
-            if (document.body && document.body !== rootScroller) { list.push(document.body); }
-            if (rootScroller) { list.push(rootScroller); }
-            return list;
-          }
-
-          function jump(el, left, top) {
-            var opts = { behavior: 'instant' };
-            if (left !== null && left !== undefined) { opts.left = left; }
-            if (top !== null && top !== undefined) { opts.top = top; }
-            try {
-              el.scrollTo(opts);
-            } catch (err) {
-              if (left !== null && left !== undefined) { el.scrollLeft = left; }
-              if (top !== null && top !== undefined) { el.scrollTop = top; }
-            }
-          }
-
-          function getPos(el) {
-            var p = frac.get(el);
-            if (!p) {
-              p = { x: el.scrollLeft, y: el.scrollTop };
-              frac.set(el, p);
-            }
-            return p;
-          }
-
-          function consume(dx, dy) {
-            var remX = dx;
-            var remY = dy;
-            for (var i = 0; i < chain.length; i++) {
-              var el = chain[i];
-              if (!el || !el.isConnected) { continue; }
-              var pos = getPos(el);
-              // WebKit reports scroll offsets as whole pixels, so track the
-              // fractional target ourselves and resync if the user scrolled
-              // the element another way mid-animation.
-              if (Math.abs(pos.x - el.scrollLeft) > 1.5) { pos.x = el.scrollLeft; }
-              if (Math.abs(pos.y - el.scrollTop) > 1.5) { pos.y = el.scrollTop; }
-
-              var wantLeft = null;
-              var wantTop = null;
-              if (remY !== 0 && axisAvailable(el, 'y', remY > 0 ? 1 : -1)) {
-                var maxY = Math.max(0, el.scrollHeight - el.clientHeight);
-                var targetY = Math.max(0, Math.min(maxY, pos.y + remY));
-                var stepY = targetY - pos.y;
-                if (stepY !== 0) {
-                  pos.y = targetY;
-                  wantTop = targetY;
-                  remY -= stepY;
-                }
-              }
-              if (remX !== 0 && axisAvailable(el, 'x', remX > 0 ? 1 : -1)) {
-                var maxX = Math.max(0, el.scrollWidth - el.clientWidth);
-                var targetX = Math.max(0, Math.min(maxX, pos.x + remX));
-                var stepX = targetX - pos.x;
-                if (stepX !== 0) {
-                  pos.x = targetX;
-                  wantLeft = targetX;
-                  remX -= stepX;
-                }
-              }
-              if (wantLeft !== null || wantTop !== null) {
-                jump(el, wantLeft, wantTop);
-              }
-              if (remX === 0 && remY === 0) { break; }
-            }
-            return { x: dx - remX, y: dy - remY };
-          }
-
-          function tick(now) {
-            rafId = 0;
-            if (lastTime === 0) { lastTime = now; }
-            var dt = Math.max(1, Math.min(50, now - lastTime));
-            lastTime = now;
-            var factor = 1 - Math.exp(-dt / TAU);
-            var stepX = Math.abs(remainingX) < 0.15 ? remainingX : remainingX * factor;
-            var stepY = Math.abs(remainingY) < 0.15 ? remainingY : remainingY * factor;
-            if (stepX !== 0 || stepY !== 0) {
-              var applied = consume(stepX, stepY);
-              remainingX -= applied.x;
-              remainingY -= applied.y;
-              if (applied.x === 0) { remainingX = 0; }
-              if (applied.y === 0) { remainingY = 0; }
-            }
-            if (Math.abs(remainingX) < 0.05 && Math.abs(remainingY) < 0.05) {
-              remainingX = 0;
-              remainingY = 0;
-              lastTime = 0;
-              return;
-            }
-            rafId = window.requestAnimationFrame(tick);
-          }
-
-          window.addEventListener('wheel', function(e) {
-            if (e.defaultPrevented || e.ctrlKey) { return; }
-            // Classic mouse wheels are tagged synchronously by the native
-            // web view before the event reaches the page. Trackpad / Magic
-            // Mouse events are never tagged and stay on WebKit's native path.
-            var mouseTick = window.__obMouseTick || 0;
-            var isMouse = e.deltaMode === 1;
-            if (mouseTick > seenMouseTick) {
-              var tagAge = performance.now() - (window.__obMouseTickAt || 0);
-              if (tagAge >= 0 && tagAge < 150) { isMouse = true; }
-              seenMouseTick = mouseTick;
-            }
-            if (!isMouse) { return; }
-            if (!e.deltaX && !e.deltaY) { return; }
-
-            // composedPath()[0] is the real element under the pointer even
-            // inside a shadow tree, where e.target is retargeted to the host.
-            var origin = (e.composedPath && e.composedPath()[0]) || e.target;
-            var nextChain = buildChain(origin);
-            var unit = e.deltaMode === 1 ? LINE_PX : (e.deltaMode === 2 ? window.innerHeight : 1);
-            var dx = e.deltaX * unit;
-            var dy = e.deltaY * unit;
-            if (!dx && !dy) { return; }
-
-            var canMove = false;
-            for (var i = 0; i < nextChain.length && !canMove; i++) {
-              if (dy !== 0 && axisAvailable(nextChain[i], 'y', dy > 0 ? 1 : -1)) { canMove = true; }
-              if (dx !== 0 && axisAvailable(nextChain[i], 'x', dx > 0 ? 1 : -1)) { canMove = true; }
-            }
-            if (!canMove) { return; }
-
-            e.preventDefault();
-            chain = nextChain;
-            remainingX += dx;
-            remainingY += dy;
-            if (rafId === 0) {
-              lastTime = 0;
-              frac = new WeakMap();
-              rafId = window.requestAnimationFrame(tick);
-            }
-          }, { passive: false });
         })();
         """
         return WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
@@ -713,8 +640,14 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     func prepareForClose() {
         suggestionTask?.cancel()
         hideSuggestionsTask?.cancel()
+        wakeRestoreWatchdog?.cancel()
+        wakeRestoreWatchdog = nil
         onSleepStateChange = nil
         onAudioStateChange = nil
+        sleepInteractionState = nil
+        sleepRestoreURL = nil
+        pendingWakeRestore = nil
+        awaitingWakeRestore = false
         discardWebView()
         cachedDataStore = nil
     }
@@ -758,6 +691,9 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
 
     private func enterSleep(restoring url: URL) {
         sleepRestoreURL = url
+        // Archive WebKit's real session/back-forward/scroll/form state before
+        // tearing down the view. Public API, no private serialization needed.
+        sleepInteractionState = webView?.interactionState
 
         suggestionTask?.cancel()
         hideSuggestionsTask?.cancel()
@@ -782,17 +718,100 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         onSleepStateChange?()
     }
 
-    /// Recreates the WKWebView for a sleeping tab and reloads its page.
+    /// Recreates the WKWebView for a sleeping tab. When WebKit saved an
+    /// interaction state, the new view restores the page, back/forward history,
+    /// scroll position and form values in place; only if that is unavailable
+    /// does it fall back to loading the saved URL.
     func wakeFromSleep() {
         guard isSleeping else { return }
         isSleeping = false
+        wakeRestoreWatchdog?.cancel()
+        wakeRestoreWatchdog = nil
         let url = sleepRestoreURL ?? currentURL
+        let state = sleepInteractionState
         sleepRestoreURL = nil
-        if let url {
+        sleepInteractionState = nil
+        pendingWakeRestore = nil
+        pendingWakeRestoreAttempts = 0
+        awaitingWakeRestore = false
+
+        if let state {
+            pendingWakeRestore = PendingWakeRestore(state: state, url: url)
+            awaitingWakeRestore = true
+            if let url {
+                hasCommittedPage = true
+                pendingURL = url
+                if currentURL != url { currentURL = url }
+                setAddressText(URLClassifier.displayString(for: url))
+            }
+            overlay = nil
+            overlayReturnsToPage = false
+            failedURL = nil
+            isLoading = true
+            progress = 0.06
+            _ = ensureWebView()
+            DispatchQueue.main.async { [weak self] in
+                self?.applyPendingWakeRestoreIfPossible()
+            }
+        } else if let url {
             hasCommittedPage = true
             startLoad(url: url)
         }
         onSleepStateChange?()
+    }
+
+    private func applyPendingWakeRestoreIfPossible() {
+        guard let pending = pendingWakeRestore, let wv = webView, !isSleeping else { return }
+        // Setting interactionState starts a restoration navigation; wait until
+        // SwiftUI has mounted the host in a window so the restored view has a
+        // real backing store and visible viewport.
+        guard hostView?.window != nil, wv.window != nil else {
+            pendingWakeRestoreAttempts += 1
+            if pendingWakeRestoreAttempts <= 60 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    self?.applyPendingWakeRestoreIfPossible()
+                }
+            } else {
+                fallbackFromWakeRestore(url: pending.url)
+            }
+            return
+        }
+        pendingWakeRestore = nil
+        pendingWakeRestoreAttempts = 0
+        let restoreURL = pending.url
+        wv.interactionState = pending.state
+        wakeRestoreWatchdog?.cancel()
+        wakeRestoreWatchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self, self.awaitingWakeRestore,
+                  let current = self.webView else { return }
+            let restoredURL = current.url
+            if restoredURL == nil || restoredURL?.absoluteString == "about:blank" {
+                self.fallbackFromWakeRestore(url: restoreURL)
+            } else {
+                self.finishWakeRestore()
+                self.navigation.publish()
+                self.refreshNavigationAvailability()
+            }
+        }
+    }
+
+    private func finishWakeRestore() {
+        guard awaitingWakeRestore else { return }
+        awaitingWakeRestore = false
+        pendingWakeRestore = nil
+        pendingWakeRestoreAttempts = 0
+        wakeRestoreWatchdog?.cancel()
+        wakeRestoreWatchdog = nil
+    }
+
+    private func fallbackFromWakeRestore(url: URL?) {
+        guard awaitingWakeRestore else { return }
+        let target = url ?? pendingWakeRestore?.url ?? currentURL
+        finishWakeRestore()
+        if let target {
+            startLoad(url: target)
+        }
     }
 
     /// Keeps the page's backdrop in sync when the theme changes.
@@ -812,28 +831,20 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     func updateMixedContentSetting() {
         guard let controller = webView?.configuration.userContentController else { return }
         controller.removeAllUserScripts()
-        // removeAllUserScripts also dropped the media observer, smooth wheel
-        // helper and memory-saving script; put them all back.
+        // removeAllUserScripts also dropped the mixed-content and media
+        // observers; put them back.
         Self.installUserScripts(on: controller)
         reloadForProtectionChange()
     }
 
     /// Installs every user script this tab needs. Kept in one place so a
     /// settings change that rebuilds the controller can never silently drop
-    /// the media observer, smooth wheel helper or Memory Saver diet.
+    /// the media observer or mixed-content protection.
     private static func installUserScripts(on controller: WKUserContentController) {
         if SettingsStore.shared.blockMixedContent {
             controller.addUserScript(SecurityManager.mixedContentScript())
         }
         controller.addUserScript(mediaActivityScript())
-        controller.addUserScript(smoothWheelScript())
-        if SettingsStore.shared.memorySaverEnabled {
-            controller.addUserScript(WKUserScript(
-                source: LiteVideo.dietScriptSource(),
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
-            ))
-        }
     }
 
     /// WebKit's (non-public) memory preferences, each skipped when the running
@@ -855,62 +866,6 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
                 preferences.setValue(value, forKey: key)
             }
         }
-    }
-
-    /// Keeps the tab's user agent in sync with the Memory Saver routing:
-    /// the mobile YouTube host gets the Mobile Safari UA, everything else the
-    /// standard WebKit UA.
-    private func syncUserAgent(for url: URL) {
-        guard let webView else { return }
-        let saver = SettingsStore.shared.memorySaverEnabled
-        if LiteVideo.usesMobileUserAgent(for: url, memorySaverEnabled: saver) {
-            if webView.customUserAgent != LiteVideo.mobileUserAgent {
-                webView.customUserAgent = LiteVideo.mobileUserAgent
-            }
-        } else if webView.customUserAgent == LiteVideo.mobileUserAgent {
-            webView.customUserAgent = nil
-        }
-    }
-
-    /// Re-applies Memory Saver routing to a live YouTube tab when the setting
-    /// is toggled: switches between the lightweight mobile page and the full
-    /// desktop page while preserving the video's playback position.
-    func applyMemorySaverChange() {
-        guard let wv = webView, let current = wv.url ?? currentURL,
-              LiteVideo.isYouTubeURL(current) else { return }
-        let saver = SettingsStore.shared.memorySaverEnabled
-        let targetBase: URL
-        if saver {
-            targetBase = LiteVideo.liteURL(for: current) ?? current
-        } else {
-            targetBase = LiteVideo.desktopURL(for: current) ?? current
-        }
-        let desiredMobile = LiteVideo.usesMobileUserAgent(for: targetBase, memorySaverEnabled: saver)
-        let currentMobile = wv.customUserAgent == LiteVideo.mobileUserAgent
-        if targetBase == current && desiredMobile == currentMobile { return }
-
-        if LiteVideo.videoID(in: current) != nil {
-            let script = "(function(){var v=document.querySelector('video');return v&&isFinite(v.currentTime)&&v.currentTime>1?Math.floor(v.currentTime):null;})()"
-            wv.evaluateJavaScript(script) { [weak self] result, _ in
-                let seconds = (result as? NSNumber)?.intValue
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let target = seconds.map { LiteVideo.withTimestamp($0, appliedTo: targetBase) } ?? targetBase
-                    self.recreateWebView(loading: target)
-                }
-            }
-        } else {
-            recreateWebView(loading: targetBase)
-        }
-    }
-
-    /// Replaces this tab's WKWebView and loads `url`, keeping the SwiftUI host
-    /// container attached so the new page renders immediately.
-    private func recreateWebView(loading url: URL) {
-        let host = hostView
-        discardWebView()
-        hostView = host
-        startLoad(url: url)
     }
 
     func applyHTTPSFirstToSuggestions() {
@@ -936,30 +891,26 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
             return
         }
 
-        // Memory Saver: heavy desktop YouTube links are loaded through the
-        // lightweight mobile web app instead.
-        let routed = LiteVideo.routedURL(for: url, memorySaverEnabled: SettingsStore.shared.memorySaverEnabled)
-
         dismissSuggestions(clear: true)
+        finishWakeRestore()
         let wv = ensureWebView()
-        syncUserAgent(for: routed)
         overlay = nil
         overlayReturnsToPage = false
         failedURL = nil
-        pendingURL = routed
+        pendingURL = url
         pendingProtectionReload = false
         crashRecoveryAttempts = 0
         isUserEditingAddress = false
 
-        setAddressText(URLClassifier.displayString(for: routed))
+        setAddressText(URLClassifier.displayString(for: url))
         if !hasCommittedPage {
-            title = displayHost(for: routed)
+            title = displayHost(for: url)
         }
         blurRequest += 1
 
         isLoading = true
         progress = 0.06
-        wv.load(URLRequest(url: routed, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 60))
+        wv.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 60))
     }
 
     private func setAddressText(_ text: String) {
@@ -1049,6 +1000,12 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         pendingProtectionReload = false
         isSleeping = false
         sleepRestoreURL = nil
+        sleepInteractionState = nil
+        pendingWakeRestore = nil
+        pendingWakeRestoreAttempts = 0
+        awaitingWakeRestore = false
+        wakeRestoreWatchdog?.cancel()
+        wakeRestoreWatchdog = nil
         latestNavState = NavigationState()
         title = "New Tab"
         isUserEditingAddress = false
@@ -1058,6 +1015,11 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     private func discardWebView() {
+        wakeRestoreWatchdog?.cancel()
+        wakeRestoreWatchdog = nil
+        pendingWakeRestore = nil
+        pendingWakeRestoreAttempts = 0
+        awaitingWakeRestore = false
         navigation.detach()
         if let wv = webView {
             wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.mediaHandlerName)
@@ -1124,9 +1086,20 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     // MARK: Navigation state
 
     private func navigationStateDidChange(_ state: NavigationState) {
+        guard state != latestNavState else { return }
         latestNavState = state
-        isLoading = state.isLoading
-        progress = state.isLoading ? max(0.04, min(1, state.progress)) : 0
+        if isLoading != state.isLoading {
+            isLoading = state.isLoading
+        }
+        let newProgress = state.isLoading ? max(0.04, min(1, state.progress)) : 0
+        // WebKit emits estimatedProgress very frequently; only publish
+        // visible changes so tab chrome is not re-rendered for every 0.1%.
+        let progressChanged = abs(newProgress - progress) >= 0.01
+            || (newProgress == 0 && progress != 0)
+            || (newProgress > 0 && progress == 0)
+        if progressChanged {
+            progress = newProgress
+        }
 
         if overlay == nil, hasCommittedPage {
             if !state.isLoading, let url = state.url, url.absoluteString != "about:blank" {
@@ -1145,13 +1118,17 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     private func refreshNavigationAvailability() {
+        let newBack: Bool
+        let newForward: Bool
         if overlay != nil {
-            canGoBack = overlayReturnsToPage && hasCommittedPage
-            canGoForward = false
+            newBack = overlayReturnsToPage && hasCommittedPage
+            newForward = false
         } else {
-            canGoBack = webView?.canGoBack ?? latestNavState.canGoBack
-            canGoForward = webView?.canGoForward ?? latestNavState.canGoForward
+            newBack = webView?.canGoBack ?? latestNavState.canGoBack
+            newForward = webView?.canGoForward ?? latestNavState.canGoForward
         }
+        if canGoBack != newBack { canGoBack = newBack }
+        if canGoForward != newForward { canGoForward = newForward }
     }
 
     private func displayHost(for url: URL) -> String {
@@ -1195,16 +1172,6 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
                 }
                 return
             }
-            // Redirect desktop YouTube navigations (links, redirects, history)
-            // into the lightweight mobile page before a heavy WebContent loads.
-            if SettingsStore.shared.memorySaverEnabled, let lite = LiteVideo.liteURL(for: url) {
-                decisionHandler(.cancel)
-                DispatchQueue.main.async { [weak self] in
-                    self?.startLoad(url: lite)
-                }
-                return
-            }
-            syncUserAgent(for: url)
             prepareForMainFrameNavigation(to: url)
             decisionHandler(.allow)
         } else {
@@ -1237,7 +1204,6 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
         if let url = webView.url, url.absoluteString != "about:blank" {
-            syncUserAgent(for: url)
             pendingURL = url
             if !isUserEditingAddress {
                 setAddressText(URLClassifier.displayString(for: url))
@@ -1246,9 +1212,9 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        finishWakeRestore()
         hasCommittedPage = true
         if let url = webView.url, url.absoluteString != "about:blank" {
-            syncUserAgent(for: url)
             currentURL = url
             pendingURL = nil
             if !isUserEditingAddress {
@@ -1265,12 +1231,12 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finishWakeRestore()
         hasCommittedPage = true
         isLoading = false
         progress = 0
         crashRecoveryAttempts = 0
         if let url = webView.url, url.absoluteString != "about:blank" {
-            syncUserAgent(for: url)
             currentURL = url
             if !isUserEditingAddress {
                 setAddressText(URLClassifier.displayString(for: url))

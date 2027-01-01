@@ -147,13 +147,6 @@ final class SettingsStore: ObservableObject {
     }
 
     // Memory management
-    /// Loads heavy video sites (YouTube) through their lightweight mobile web
-    /// app, trims in-page bloat, evicts played video buffers and terminates
-    /// background WebKit processes immediately. On by default because a single
-    /// desktop YouTube tab otherwise uses close to 1 GB of RAM.
-    @Published var memorySaverEnabled: Bool {
-        didSet { persist(memorySaverEnabled, key: Keys.memorySaverEnabled) }
-    }
     @Published var autoCleanup: Bool {
         didSet { persist(autoCleanup, key: Keys.autoCleanup) }
     }
@@ -196,7 +189,6 @@ final class SettingsStore: ObservableObject {
         static let clearOnQuit = "browser.clearDataOnQuit"
         static let tabSleepEnabled = "browser.tabSleepEnabled"
         static let tabSleepDelay = "browser.tabSleepDelay"
-        static let memorySaverEnabled = "browser.memorySaverEnabled"
         static let autoCleanup = "browser.autoCleanup"
         static let cleanupInterval = "browser.cleanupInterval"
         static let searchEngine = "browser.searchEngine"
@@ -226,7 +218,6 @@ final class SettingsStore: ObservableObject {
         tabSleepEnabled = defaults.object(forKey: Keys.tabSleepEnabled) as? Bool ?? true
         tabSleepDelay = TabSleepDelay(rawValue: defaults.string(forKey: Keys.tabSleepDelay) ?? "") ?? .minute1
 
-        memorySaverEnabled = defaults.object(forKey: Keys.memorySaverEnabled) as? Bool ?? true
         autoCleanup = defaults.object(forKey: Keys.autoCleanup) as? Bool ?? false
         cleanupInterval = CleanupInterval(rawValue: defaults.string(forKey: Keys.cleanupInterval) ?? "") ?? .daily
 

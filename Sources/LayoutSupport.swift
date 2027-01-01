@@ -432,7 +432,7 @@ final class FaviconService {
 }
 
 struct FaviconView: View {
-    @ObservedObject var tab: BrowserTab
+    @ObservedObject var summary: TabSummary
     var size: CGFloat = Metrics.faviconSize
     let palette: Palette
     var tint: Color? = nil
@@ -440,14 +440,14 @@ struct FaviconView: View {
     @State private var image: NSImage?
 
     private var hostKey: String {
-        guard !tab.isPrivate, let host = tab.currentURL?.host, !host.isEmpty else { return "" }
-        return host.lowercased()
+        guard !summary.isPrivate else { return "" }
+        return summary.host
     }
 
     private var fallbackSymbol: String {
-        if tab.isSleeping { return "moon.zzz.fill" }
-        if tab.isPrivate { return "eye.slash.fill" }
-        if tab.isPlayingAudio { return "speaker.wave.2.fill" }
+        if summary.isSleeping { return "moon.zzz.fill" }
+        if summary.isPrivate { return "eye.slash.fill" }
+        if summary.isPlayingAudio { return "speaker.wave.2.fill" }
         return "globe"
     }
 

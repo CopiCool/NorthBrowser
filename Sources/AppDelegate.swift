@@ -69,7 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // active and toggle the chrome when it touches the left/top edge.
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
             MainActor.assumeIsolated {
-                guard let window = self.mainWindow, window.isKeyWindow else { return }
+                guard FramelessMode.shared.isActive,
+                      let window = self.mainWindow, window.isKeyWindow else { return }
                 FramelessMode.shared.pointerMoved(to: event.locationInWindow, windowSize: window.frame.size)
             }
             return event

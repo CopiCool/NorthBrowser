@@ -6,24 +6,54 @@ import Darwin
 
 // MARK: - Models
 
-struct MemorySnapshot: Equatable {
+struct MemorySnapshot: Equatable, Sendable {
     var appBytes: UInt64 = 0
     var webContentBytes: UInt64 = 0
-    var webKitHelperBytes: UInt64 = 0
+    var gpuBytes: UInt64 = 0
+    var networkingBytes: UInt64 = 0
+    var otherHelperBytes: UInt64 = 0
+    var webContentProcessCount: Int = 0
     var webKitMeasured: Bool = false
     var physicalBytes: UInt64 = 0
+
+    var webKitHelperBytes: UInt64 {
+        gpuBytes + networkingBytes + otherHelperBytes
+    }
 
     var totalBrowserBytes: UInt64 {
         appBytes + (webKitMeasured ? webContentBytes + webKitHelperBytes : 0)
     }
 }
 
-struct StorageSnapshot: Equatable {
+struct StorageSnapshot: Equatable, Sendable {
     var cacheBytes: UInt64 = 0
     var websiteDataBytes: UInt64 = 0
     var siteCount: Int = 0
     var cookieCount: Int = 0
     var diskCacheBytes: UInt64 = 0
+}
+
+enum TabMemoryStatus: String, Sendable {
+    case active = "Active"
+    case background = "Background"
+    case loading = "Loading"
+    case playingMedia = "Playing media"
+    case suspended = "Suspended"
+    case blank = "Blank"
+}
+
+/// One row in the lightweight task manager. Values are real OS measurements;
+/// `footprintBytes` is nil when there is no live renderer to measure (a blank
+/// or suspended tab) or when WebKit does not expose a process identifier.
+struct TabMemorySnapshot: Equatable, Identifiable, Sendable {
+    let id: UUID
+    let title: String
+    let host: String
+    let isPrivate: Bool
+    let status: TabMemoryStatus
+    let processIdentifier: Int32?
+    let footprintBytes: UInt64?
+    let canSuspend: Bool
 }
 
 enum MemoryPressureLevel: String {
@@ -43,6 +73,7 @@ final class MemoryManager: ObservableObject {
     static let shared = MemoryManager()
 
     @Published private(set) var snapshot = MemorySnapshot()
+    @Published private(set) var tabSnapshots: [TabMemorySnapshot] = []
     @Published private(set) var storage = StorageSnapshot()
     @Published private(set) var pressureLevel: MemoryPressureLevel = .normal
     @Published private(set) var pressureEventsHandled: Int = 0
@@ -51,6 +82,7 @@ final class MemoryManager: ObservableObject {
     @Published private(set) var nextCleanup: Date?
     @Published private(set) var isCleaning = false
     @Published private(set) var lastCleanupWasAutomatic = false
+    @Published private(set) var lastMemoryRefresh: Date?
 
     private var pressureSource: DispatchSourceMemoryPressure?
     private var cleanupTimer: DispatchSourceTimer?
@@ -58,6 +90,16 @@ final class MemoryManager: ObservableObject {
     private var started = false
 
     private let lastCleanupKey = "browser.lastAutoCleanup"
+
+    private struct TabDescriptor: Sendable {
+        let id: UUID
+        let title: String
+        let host: String
+        let isPrivate: Bool
+        let status: TabMemoryStatus
+        let processIdentifier: Int32?
+        let canSuspend: Bool
+    }
 
     private init() {}
 
@@ -104,7 +146,10 @@ final class MemoryManager: ObservableObject {
         Task { [weak self] in
             // Free only in-memory caches; never wipe cookies or sign the user out.
             await PrivacyManager.shared.releaseMemoryCaches()
-            self?.refreshMemorySnapshot()
+            await self?.refreshMemorySnapshot(
+                tabs: BrowserController.shared.tabs,
+                activeTabID: BrowserController.shared.activeTabID
+            )
         }
     }
 
@@ -178,13 +223,81 @@ final class MemoryManager: ObservableObject {
         lastCleanup = Date()
         UserDefaults.standard.set(lastCleanup, forKey: lastCleanupKey)
         await refreshStorage()
+        await refreshMemorySnapshot(
+            tabs: BrowserController.shared.tabs,
+            activeTabID: BrowserController.shared.activeTabID
+        )
         rescheduleAutomaticCleanup()
     }
 
     // MARK: Measurements
 
-    func refreshMemorySnapshot() {
-        snapshot = MemoryIntrospection.snapshot()
+    /// Scans process footprints off the main thread, then publishes the
+    /// aggregate snapshot plus one real per-tab row for each open tab. Passing
+    /// no tabs updates only the aggregate (for panes that do not show tasks).
+    func refreshMemorySnapshot(tabs: [BrowserTab] = [], activeTabID: UUID? = nil) async {
+        let descriptors: [TabDescriptor] = tabs.map { tab in
+            let status: TabMemoryStatus
+            if tab.isSleeping {
+                status = .suspended
+            } else if tab.webView == nil {
+                status = .blank
+            } else if tab.id == activeTabID {
+                status = .active
+            } else if tab.isLoading {
+                status = .loading
+            } else if tab.isPlayingAudio {
+                status = .playingMedia
+            } else {
+                status = .background
+            }
+
+            let address = tab.currentURL ?? (tab.isSleeping ? URL(string: tab.urlText) : nil)
+            let host = address?.host ?? tab.urlText
+            let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pid: Int32? = (status == .suspended || status == .blank) ? nil : tab.rendererProcessIdentifier
+            let canSuspend = tab.id != activeTabID && tab.canSuspend
+
+            return TabDescriptor(
+                id: tab.id,
+                title: title.isEmpty ? "New Tab" : title,
+                host: host,
+                isPrivate: tab.isPrivate,
+                status: status,
+                processIdentifier: pid,
+                canSuspend: canSuspend
+            )
+        }
+
+        let scan: MemoryIntrospection.ScanResult = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: MemoryIntrospection.scan())
+            }
+        }
+
+        snapshot = scan.snapshot
+        if !descriptors.isEmpty {
+            tabSnapshots = descriptors.map { descriptor in
+                let footprint: UInt64?
+                if let pid = descriptor.processIdentifier, pid > 0 {
+                    let bytes = scan.footprints[pid] ?? MemoryIntrospection.footprint(of: pid)
+                    footprint = bytes > 0 ? bytes : nil
+                } else {
+                    footprint = nil
+                }
+                return TabMemorySnapshot(
+                    id: descriptor.id,
+                    title: descriptor.title,
+                    host: descriptor.host,
+                    isPrivate: descriptor.isPrivate,
+                    status: descriptor.status,
+                    processIdentifier: descriptor.processIdentifier,
+                    footprintBytes: footprint,
+                    canSuspend: descriptor.canSuspend
+                )
+            }
+        }
+        lastMemoryRefresh = Date()
     }
 
     func refreshStorage() async {
@@ -202,8 +315,8 @@ final class MemoryManager: ObservableObject {
     }
 
     /// Refreshes everything once; used when the Memory pane appears or after an action.
-    func refreshAll() async {
-        refreshMemorySnapshot()
+    func refreshAll(tabs: [BrowserTab] = [], activeTabID: UUID? = nil) async {
+        await refreshMemorySnapshot(tabs: tabs, activeTabID: activeTabID)
         await refreshStorage()
     }
 
@@ -256,34 +369,52 @@ final class MemoryManager: ObservableObject {
 enum MemoryIntrospection {
     private typealias ResponsibilityFunction = @convention(c) (Int32) -> Int32
 
+    struct ScanResult: Sendable {
+        let snapshot: MemorySnapshot
+        let footprints: [Int32: UInt64]
+    }
+
     private static let responsibility: ResponsibilityFunction? = {
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2),
                                  "responsibility_get_pid_responsible_for_pid") else { return nil }
         return unsafeBitCast(symbol, to: ResponsibilityFunction.self)
     }()
 
-    static func snapshot() -> MemorySnapshot {
+    static func scan() -> ScanResult {
         var result = MemorySnapshot()
         result.physicalBytes = ProcessInfo.processInfo.physicalMemory
-        result.appBytes = footprint(of: getpid())
+        var footprints: [Int32: UInt64] = [:]
 
-        guard let responsibility else { return result }
         let myPID = getpid()
+        let appBytes = footprint(of: myPID)
+        result.appBytes = appBytes
+        footprints[myPID] = appBytes
+
+        guard let responsibility else {
+            return ScanResult(snapshot: result, footprints: footprints)
+        }
         // Normally this app is its own responsible process. When it is launched
         // from a shell or test harness, macOS attributes it and its WebKit XPC
         // helpers to that parent instead, so accept that shared owner as well.
         let myOwner = responsibility(myPID)
         let byteCount = proc_listallpids(nil, 0)
-        guard byteCount > 0 else { return result }
+        guard byteCount > 0 else {
+            return ScanResult(snapshot: result, footprints: footprints)
+        }
 
         var pids = [Int32](repeating: 0, count: Int(byteCount) + 64)
         let count = pids.withUnsafeMutableBufferPointer { buffer in
             proc_listallpids(buffer.baseAddress, Int32(buffer.count * MemoryLayout<Int32>.size))
         }
-        guard count > 0 else { return result }
+        guard count > 0 else {
+            return ScanResult(snapshot: result, footprints: footprints)
+        }
 
         var webContent: UInt64 = 0
-        var helpers: UInt64 = 0
+        var gpu: UInt64 = 0
+        var networking: UInt64 = 0
+        var otherHelpers: UInt64 = 0
+        var webContentProcesses = 0
         var measured = false
 
         for index in 0..<Int(count) {
@@ -300,21 +431,30 @@ enum MemoryIntrospection {
 
             guard path.contains("WebKit.framework") || path.contains("com.apple.WebKit") else { continue }
             let bytes = footprint(of: pid)
+            footprints[pid] = bytes
             measured = true
             if path.contains("WebContent") {
                 webContent += bytes
+                webContentProcesses += 1
+            } else if path.contains("WebKit.GPU") || path.contains("GPU.xpc") {
+                gpu += bytes
+            } else if path.contains("Networking") {
+                networking += bytes
             } else {
-                helpers += bytes
+                otherHelpers += bytes
             }
         }
 
         result.webContentBytes = webContent
-        result.webKitHelperBytes = helpers
+        result.webContentProcessCount = webContentProcesses
+        result.gpuBytes = gpu
+        result.networkingBytes = networking
+        result.otherHelperBytes = otherHelpers
         result.webKitMeasured = measured
-        return result
+        return ScanResult(snapshot: result, footprints: footprints)
     }
 
-    private static func footprint(of pid: pid_t) -> UInt64 {
+    static func footprint(of pid: pid_t) -> UInt64 {
         if pid == getpid() {
             var info = task_vm_info_data_t()
             var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -341,7 +481,7 @@ enum MemoryIntrospection {
 // MARK: - Storage introspection
 
 enum StorageIntrospection {
-    struct Sizes {
+    struct Sizes: Sendable {
         let cacheBytes: UInt64
         let websiteDataBytes: UInt64
     }
